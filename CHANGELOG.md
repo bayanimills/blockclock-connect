@@ -6,6 +6,17 @@ Notable changes to BlockClock Connect. Format follows
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-13
+
+### Fixed
+- An unreachable clock no longer looks healthy. A refused connection, no
+  route to host or an unresolvable address used to count as a repaint stall,
+  so every frame read "accepted" while the clock was off the network. These
+  now raise `ClockUnreachable`: the feeder backs off and `/api/state` reports
+  `clock_online: false` with the reason in `clock_error`, which the UI shows.
+- Three no-reply pushes in a row now ask `/api/status` whether the clock is
+  still there; silence there too reports it offline.
+
 ## [0.6.1] - 2026-10-06
 
 ### Fixed

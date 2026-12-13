@@ -19,9 +19,11 @@ verified against real hardware and must not be "simplified":
     the single place that applies it.
 """
 
+import errno
 import json
 import logging
 import os
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -47,6 +49,34 @@ LED_WARM_WHITE = "00000060"   # W channel only - neutral frames
 # --------------------------------------------------------------------------- #
 # Auth: the one path every clock request takes
 # --------------------------------------------------------------------------- #
+
+# Errors that mean nothing at the clock's address took the connection. A
+# repainting clock still accepts TCP (it just stalls the reply), so these are
+# never a repaint: the clock is off, off the network, or at another address.
+UNREACHABLE_ERRNOS = {errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH,
+                      getattr(errno, "EHOSTDOWN", 112)}
+# Consecutive no-reply pushes before /api/status is asked whether the clock
+# is still there at all.
+STALL_PROBE_AFTER = 3
+
+
+class ClockUnreachable(Exception):
+    """Nothing answers at the clock's address. Not a repaint stall, so the
+    frame was NOT taken. The caller reports the clock offline and backs off."""
+
+
+def unreachable_reason(exc):
+    """A short reason if `exc` means the clock could not be reached at all,
+    else None (a timeout, reset or garbage reply is a repaint stall)."""
+    r = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(r, socket.gaierror):
+        return "address does not resolve"
+    if isinstance(r, TimeoutError) or not isinstance(r, OSError):
+        return None
+    if isinstance(r, ConnectionRefusedError) or r.errno in UNREACHABLE_ERRNOS:
+        return r.strerror or type(r).__name__
+    return None
+
 
 class ClockAuthError(Exception):
     """The clock answered 401: it needs a password, or rejected ours. Never
@@ -186,6 +216,7 @@ class ClockClient:
         self.password = password or ""
         self.write_interval_s = write_interval_s
         self._last_write = 0.0
+        self.stall_streak = 0   # consecutive pushes with no clean reply
         self._opener = self._build_opener()
         self.stop_event = None  # optional threading.Event; set -> abort waits
 
@@ -240,6 +271,10 @@ class ClockClient:
           * other HTTP error        -> device answered with an error -> False
           * HTTP 401                -> ClockAuthError (needs/rejected password);
                                        the caller surfaces it, no retry here
+          * refused / no route /    -> ClockUnreachable: nothing is at the
+            unresolvable              address, so the frame was NOT taken
+          * STALL_PROBE_AFTER       -> /api/status is asked; no answer there
+            stalls in a row            either -> ClockUnreachable
         """
         if respect_rate:
             self._rate_wait()
@@ -250,6 +285,7 @@ class ClockClient:
             with self._get(path, timeout=timeout) as r:
                 body = r.read().decode("utf-8", "replace")
                 self._last_write = time.time()
+                self.stall_streak = 0
                 log.info("push %s -> %s", path, body.strip()[:80])
                 return True
         except urllib.error.HTTPError as e:
@@ -274,7 +310,21 @@ class ClockClient:
             # no reply / reset / an unparseable half-answer right after a write
             # == it took the frame and went dark (HTTPException covers
             # BadStatusLine and RemoteDisconnected)
+            reason = unreachable_reason(e)
+            if reason:
+                log.info("push %s -> clock unreachable (%s)", path, reason)
+                raise ClockUnreachable(
+                    f"The clock at {self.host} is not reachable ({reason}). "
+                    "Check it is powered on and on the network.") from e
             self._last_write = time.time()
+            self.stall_streak += 1
             log.info("push %s -> no clean reply (%r); treating as accepted "
-                     "(repaint stall)", path, e)
+                     "(repaint stall %d)", path, e, self.stall_streak)
+            if self.stall_streak >= STALL_PROBE_AFTER:
+                # long enough for any repaint to finish; the oracle decides
+                if self.status(timeout=60) is None:
+                    raise ClockUnreachable(
+                        f"The clock at {self.host} has not answered "
+                        f"{self.stall_streak} frames in a row.") from e
+                self.stall_streak = 0
             return True
