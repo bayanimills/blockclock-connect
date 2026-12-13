@@ -765,7 +765,10 @@ def create_app(store, feeder=None):
             or state.get("last_frame")
         return jsonify({
             "connected": public_clock(cfg),
-            "clock_error": feeder.auth_error if feeder else None,
+            "clock_error": (feeder.auth_error or feeder.offline_error)
+                           if feeder else None,
+            "clock_online": None if not feeder or not feeder.client
+                            else not feeder.offline_error,
             "running": bool(feeder and feeder.driving),
             "config": public_config(cfg),  # never includes the Shopify token
             "last_frame": last_frame,
@@ -2162,6 +2165,122 @@ def selfcheck():
         client._get = boom
         assert client.push(show_number_path(1), respect_rate=False) is True
 
+    def t_push_unreachable_is_not_a_repaint():
+        # refused / no route / no DNS means nothing took the frame
+        import errno as _errno
+        import socket as _socket
+        import urllib.error as _ue
+        from clock import ClockClient, ClockUnreachable
+
+        for exc in (_ue.URLError(OSError(_errno.EHOSTUNREACH,
+                                         "No route to host")),
+                    _ue.URLError(ConnectionRefusedError(_errno.ECONNREFUSED,
+                                                        "refused")),
+                    _ue.URLError(_socket.gaierror(-2, "no name")),
+                    OSError(_errno.ENETUNREACH, "Network is unreachable")):
+            client = ClockClient("192.0.2.9")
+
+            def boom(path, timeout=40, _e=exc):
+                raise _e
+
+            client._get = boom
+            try:
+                client.push(show_number_path(1), respect_rate=False)
+            except ClockUnreachable:
+                pass
+            else:
+                raise AssertionError(f"{exc!r} was treated as accepted")
+            assert client._last_write == 0.0   # no write window was spent
+
+        # a timeout is still a repaint stall
+        client = ClockClient("192.0.2.9")
+
+        def slow(path, timeout=40):
+            raise _ue.URLError(TimeoutError("timed out"))
+
+        client._get = slow
+        assert client.push(show_number_path(1), respect_rate=False) is True
+
+    def t_push_stall_streak_probes_status():
+        # repeated stalls ask /api/status; silence there too = unreachable
+        from http.client import BadStatusLine
+        from clock import ClockClient, ClockUnreachable, STALL_PROBE_AFTER
+
+        def stall(path, timeout=40):
+            raise BadStatusLine("<pre>")
+
+        alive = ClockClient("192.0.2.9")
+        alive._get = stall
+        alive.status = lambda timeout=15: {"is_micro": False}
+        for _ in range(STALL_PROBE_AFTER * 2):
+            assert alive.push(show_number_path(1), respect_rate=False) is True
+        assert alive.stall_streak < STALL_PROBE_AFTER
+
+        dead = ClockClient("192.0.2.9")
+        dead._get = stall
+        dead.status = lambda timeout=15: None
+        for _ in range(STALL_PROBE_AFTER - 1):
+            assert dead.push(show_number_path(1), respect_rate=False) is True
+        try:
+            dead.push(show_number_path(1), respect_rate=False)
+        except ClockUnreachable:
+            pass
+        else:
+            raise AssertionError("silent clock still treated as accepted")
+
+    def t_feeder_reports_unreachable_clock():
+        # an unreachable clock is surfaced as offline, then cleared on return
+        import feeder as feeder_mod
+        from clock import ClockUnreachable
+
+        class GoneClient:
+            host = "192.0.2.9"
+            password = ""
+
+            def __init__(self):
+                self.write_interval_s = MIN_WRITE_INTERVAL_S
+                self._last_write = 0.0
+                self.stop_event = None
+                self.shows = 0
+                self.seen_offline = None
+
+            def status(self, timeout=15):
+                return None
+
+            def seconds_until_ready(self):
+                return 0.0
+
+            def _rate_wait(self):
+                pass
+
+            def push(self, path, respect_rate=True, _tries=2, timeout=40):
+                if path.startswith("/api/show"):
+                    self.shows += 1
+                    if self.shows == 1:
+                        raise ClockUnreachable("The clock at 192.0.2.9 is "
+                                               "not reachable (No route).")
+                    self.seen_offline = f4.offline_error
+                    f4.stop_event.set()
+                return True
+
+        s4 = Store(tempfile.mkdtemp(prefix="blockclock-selfcheck-"))
+        cfg4 = s4.config
+        cfg4["clock"] = {"ip": "192.0.2.9", "model": "BLOCKCLOCK mini",
+                         "version": "test"}
+        s4.save_config(cfg4)
+        f4 = Feeder(s4)
+        fake = GoneClient()
+        f4._new_client = lambda ip, interval: fake
+        backoff = feeder_mod.FAIL_BACKOFF_MAX_S
+        feeder_mod.FAIL_BACKOFF_MAX_S = 0
+        try:
+            f4.run()
+        finally:
+            feeder_mod.FAIL_BACKOFF_MAX_S = backoff
+        assert fake.seen_offline and "not reachable" in fake.seen_offline
+        assert f4.offline_error is None, f4.offline_error   # cleared on return
+        assert f4.push_fails == 0, f4.push_fails
+
     def t_feeder_survives_push_failure():
         # one failed push costs ONE cycle - the feeder keeps rotating
         from http.client import BadStatusLine
@@ -2815,6 +2934,12 @@ def selfcheck():
          t_push_survives_garbage_reply),
         ("feeder: a failed push costs one cycle, not the thread",
          t_feeder_survives_push_failure),
+        ("clock: refused/no route/no DNS is unreachable, not a repaint",
+         t_push_unreachable_is_not_a_repaint),
+        ("clock: a run of stalls asks /api/status before trusting them",
+         t_push_stall_streak_probes_status),
+        ("feeder: an unreachable clock is reported offline, then cleared",
+         t_feeder_reports_unreachable_clock),
         ("test push accepts any enabled frame id",
          t_test_accepts_any_enabled_frame),
         ("clock: no password sends no auth header",

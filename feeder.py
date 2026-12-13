@@ -31,7 +31,7 @@ import time
 import urllib.error
 from http.client import HTTPException
 
-from clock import ClockAuthError, ClockClient, clock_password, lights_path, \
+from clock import ClockAuthError, ClockClient, ClockUnreachable, clock_password, lights_path, \
     pause_path, pick_path, preview_slots, update_rate_path
 import sources
 from sources import build_frames
@@ -74,6 +74,7 @@ class Feeder(threading.Thread):
         self.original_tag = None
         self.push_fails = 0           # consecutive failed cycles
         self.auth_error = None        # message while the clock says 401
+        self.offline_error = None     # message while the clock is unreachable
 
     # ------------------------------------------------------------------ API #
 
@@ -400,6 +401,7 @@ class Feeder(threading.Thread):
                         self._restore()
                     self.client = None
                     self.auth_error = None
+                    self.offline_error = None
                     self.wake.clear()
                     self.wake.wait(IDLE_POLL_S)
                     continue
@@ -504,6 +506,16 @@ class Feeder(threading.Thread):
                     self.wake.clear()
                     self.wake.wait(AUTH_RETRY_S)
                     continue
+                except ClockUnreachable as e:
+                    # nothing took the frame: say the clock is offline (not
+                    # "accepted"), then back off and keep trying
+                    self.push_fails += 1
+                    if self.offline_error != str(e):
+                        log.warning("clock %s: %s", self.client.host, e)
+                    self.offline_error = str(e)
+                    self.stop_event.wait(min(5 * self.push_fails,
+                                             FAIL_BACKOFF_MAX_S))
+                    continue
                 except TRANSIENT_ERRORS as e:
                     self.push_fails += 1
                     log.warning("cycle failed (%d in a row): %r",
@@ -517,8 +529,11 @@ class Feeder(threading.Thread):
                     self.stop_event.wait(min(5 * self.push_fails,
                                              FAIL_BACKOFF_MAX_S))
                     continue
+                if self.offline_error:
+                    log.info("clock %s is back", self.client.host)
                 self.push_fails = 0
                 self.auth_error = None
+                self.offline_error = None
         except Exception:
             log.exception("feeder crashed")
         finally:
